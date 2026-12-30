@@ -5,14 +5,15 @@ server.py 的 FastAPI 路由直接调用本类的方法。
 
 通用能力（状态管理、并发防护、SSE 流）由基类提供。
 
-v0.2.5 变更：
-    - 移除 integrated / custom 范式，统一为 workflow 范式
-    - BaseEngine 的 7 个 ``_xxx_impl`` 方法从 ``@abstractmethod`` 改为默认
-      ``raise NotImplementedError`` 实现
-    - **不要直接继承 BaseEngine**，必须继承 WorkflowEngine
+范式现状（v0.2.5+）：
+    - workflow   ：继承 WorkflowEngine，只需实现 ``_build_workflow`` +
+      ``_capabilities_impl``，用 YAML 描述节点拓扑（当前暂不开放创建入口）
+    - integrated ：继承 CustomEngine，实现全部 7 个 ``_xxx_impl``，
+      推理逻辑完全自写（**创建引擎的默认范式**）
+    - custom     ：已移除（旧写法直接覆写 8 端点绕过状态机，不再支持）
+    - BaseEngine 的 7 个 ``_xxx_impl`` 默认 ``raise NotImplementedError``
+    - **不要直接继承 BaseEngine**，必须继承 WorkflowEngine 或 CustomEngine
     - 直接继承 BaseEngine 会触发 ``DeprecationWarning``
-    - WorkflowEngine 子类只需实现 ``_build_workflow`` + ``_capabilities_impl``
-      两个方法，其余 6 个 ``_xxx_impl`` 继承 WorkflowEngine 默认实现
 """
 
 from __future__ import annotations
@@ -61,11 +62,12 @@ class BaseEngine(ABC):
         - 进程管理（由 EngineManager 处理）
         - UI 渲染（由 ui.py 处理）
 
-    v0.2.5 警告：
-        不要直接继承 BaseEngine，必须继承 WorkflowEngine。
+    v0.2.5+ 警告：
+        不要直接继承 BaseEngine，必须继承 WorkflowEngine 或 CustomEngine。
         直接继承 BaseEngine 会触发 DeprecationWarning。
-        7 个 ``_xxx_impl`` 方法有默认 ``raise NotImplementedError`` 实现，
-        WorkflowEngine 已覆写其中 6 个（除 ``_capabilities_impl``）。
+        7 个 ``_xxx_impl`` 方法有默认 ``raise NotImplementedError`` 实现：
+        WorkflowEngine 覆写了其中 6 个（除 ``_capabilities_impl``），
+        CustomEngine 不覆写（子类全部实现）。
     """
 
     def __init_subclass__(cls, **kwargs):

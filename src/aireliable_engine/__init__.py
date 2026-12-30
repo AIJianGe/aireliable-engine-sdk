@@ -254,6 +254,21 @@ from .vram_manager import (
     close_platform_vram_manager,
     get_platform_vram_manager,
 )
+# v0.4.0+ 设备探测 SDK（任务 71：从 core.gpu_probe 下沉）
+# 本地多源（nvidia-smi / torch / nvcuda.dll）+ 平台 HTTP 双模式
+from .device import (
+    DeviceInfo,
+    clear_cache as clear_device_cache,
+    compute_capability,
+    device_info,
+    get_device_name,
+    has_vram_for,
+    probe as probe_device,
+    query_free_vram_gb,
+    resolve_device,
+    supports_bf16,
+    supports_fp8,
+)
 # v0.3.4+ 引擎任务上报 SDK（引擎子进程 → 平台 gateway 任务状态上报）
 # 详见 TASK_CENTER_V034_ANALYSIS.md T5
 from .task_reporter import (
@@ -261,6 +276,12 @@ from .task_reporter import (
     close_platform_task_reporter,
     get_platform_task_reporter,
 )
+# 任务 71 P0-B：引擎通用进度上报基类（阶段常量与语义化方法留在引擎）
+from .progress import BaseProgressReporter
+# 任务 71 P1-A：variant / 模型路径解析（统一平台 missing_file_ids 口径）
+from .model_paths import check_model_files, resolve_model_paths
+# 任务 71 P1-B：引擎公共配置字段基类（13 引擎 EngineConfig 的公共超集）
+from .config import EngineConfig
 # v0.3.5+ 音色库客户端 SDK（引擎子进程 → gateway 音色库 API 调用）
 # 详见 INDEXTTS2_SDK_VOICE_LIBRARY_ANALYSIS.md
 # 用于 IndexTTS2 / VoxCPM 等 TTS 引擎 webUI 访问平台音色库 CRUD
@@ -285,8 +306,25 @@ from .package import (
     read_package_json,
     write_package_json,
 )
+# 任务 71 P0-C：引擎 HTTP 服务骨架（13 份 server.py 公共部分下沉）
+# 注意：工厂命名 build_engine_app，避免与 remote_routes.create_engine_app 冲突
+from .server import (
+    build_engine_app,
+    get_config,
+    get_engine,
+    mount_upload,
+    parse_server_args,
+    run_engine_server,
+)
+# v0.5.0+：引擎侧模型清单（GET /models，字段与平台「模型管理」同口径）
+from .model_inventory import (
+    build_model_inventory,
+    empty_inventory,
+    load_manifest_models,
+    resolve_manifest_path,
+)
 
-__version__ = "0.3.0"
+__version__ = "0.5.0"
 
 __all__ = [
     # ===== 引擎基类 =====
@@ -295,6 +333,18 @@ __all__ = [
     "EngineBusyError",
     "EngineLoadError",
     "EngineInferError",
+    # ===== 引擎服务骨架（任务 71 P0-C）=====
+    "build_engine_app",
+    "run_engine_server",
+    "parse_server_args",
+    "get_engine",
+    "get_config",
+    "mount_upload",
+    # ===== 引擎侧模型清单（v0.5.0+）=====
+    "build_model_inventory",
+    "empty_inventory",
+    "load_manifest_models",
+    "resolve_manifest_path",
     # ===== 8 端点 schema =====
     "ENGINE_API_VERSION",
     "HealthResponse",
@@ -463,10 +513,29 @@ __all__ = [
     "PlatformVramManager",
     "get_platform_vram_manager",
     "close_platform_vram_manager",
+    # ===== 设备探测（v0.4.0+）=====
+    "DeviceInfo",
+    "device_info",
+    "get_device_name",
+    "resolve_device",
+    "query_free_vram_gb",
+    "has_vram_for",
+    "supports_bf16",
+    "supports_fp8",
+    "compute_capability",
+    "probe_device",
+    "clear_device_cache",
     # ===== 引擎任务上报（v0.3.4+）=====
     "PlatformTaskReporter",
     "get_platform_task_reporter",
     "close_platform_task_reporter",
+    # ===== 引擎进度上报基类（任务 71 P0-B）=====
+    "BaseProgressReporter",
+    # ===== variant / 模型路径解析（任务 71 P1-A）=====
+    "resolve_model_paths",
+    "check_model_files",
+    # ===== 引擎公共配置基类（任务 71 P1-B）=====
+    "EngineConfig",
     # ===== 音色库客户端（v0.3.5+）=====
     "VoiceLibraryClient",
     "VoiceLibraryClientError",

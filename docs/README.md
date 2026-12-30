@@ -11,20 +11,23 @@
 | 第一次接触 | 本仓 `README.md` → [manifest.md](manifest.md) → [workflow.md](workflow.md) → [http-contract.md](http-contract.md) |
 | 要改已有引擎 | [manifest.md](manifest.md) → [workflow.md](workflow.md) → [faq.md](faq.md) |
 | 要发布/分发引擎 | [package.md](package.md) → [manifest.md](manifest.md) 的 `package` 段 |
+| 要用 GPU / 查显存 | [device.md](device.md) → [faq.md](faq.md) |
 | 联调报错 | [faq.md](faq.md) → [http-contract.md](http-contract.md) |
 
 ## 文档清单与行数（实测）
 
 | 文档 | 内容 | 行数 |
 |---|---|---|
-| `README.md`（仓根） | 安装、最小引擎、CLI 四命令 | 168 |
+| `README.md`（仓根） | 安装、最小引擎、CLI 四命令 | 170 |
 | [manifest.md](manifest.md) | `manifest.yaml` 全字段与校验规则 | 140 |
-| [http-contract.md](http-contract.md) | 8 端点契约、SSE、错误格式、版本握手 | 158 |
+| [http-contract.md](http-contract.md) | 8 端点契约、SSE、进度上报、服务骨架/upload、错误格式、版本握手 | 189 |
 | [workflow.md](workflow.md) | 工作流 YAML、节点、条件 DSL、自定义节点 | 115 |
 | [package.md](package.md) | 包布局、`pack`、哈希、导入与来源记录 | 86 |
+| [device.md](device.md) | 设备探测、platform/local 模式、显存三态查询、dtype 能力 | 83 |
 | [faq.md](faq.md) | 常见报错与排查 | 59 |
 
-合计 **726 行**（非空行口径），满足 5+1 篇 ≤ 800 行的预算。
+合计 **872 行**（非空行口径）。0.4.0 新增「dtype 能力」「进度上报」「服务骨架与 upload」
+三块，篇幅预算相应放宽至 ≤ 900 行。
 
 ## 约定
 
@@ -35,5 +38,5 @@
 
 ## 版本
 
-- 文档对应 SDK `0.3.0`、`manifest_schema_version: "0.4"`、`engine_api_version: "1"`。
+- 文档对应 SDK `0.5.0`、`manifest_schema_version: "0.4"`、`engine_api_version: "1"`。
 - 契约破坏性变更才会提升 `engine_api_version`；平台启动握手会校验 `/health.engine_api_version`。

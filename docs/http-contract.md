@@ -57,6 +57,38 @@
 - `type`：`image` / `voice` / `video` / `threed` / `llm` 等
 - `available`：模型文件是否就绪；`false` 时平台会提示缺少模型
 - `input_schema`：可选，引擎推理输入的 JSON Schema（供 MCP/表单生成）
+- v0.5.0+：`build_engine_app` 会用引擎 `manifest.yaml` 的 `models` 块覆盖
+  `available` / `missing_file_ids` / `alias` / `precision` / `vram_required`，
+  与平台「引擎详情 → 模型管理」保持同一口径
+
+## 2.1 GET /models（v0.5.0+）
+
+引擎侧模型清单，字段名与平台 `ModelFileChecker` / `VariantStatus` 一致：
+
+```json
+{
+  "models_root": "models",
+  "summary": {"file_count": 24, "ready_files": 21, "variant_count": 6,
+              "available_variants": 3, "total_expected_bytes": 66751521896},
+  "variants": [
+    {"name": "q8", "alias_text": "Q8", "precision": "q8_0",
+     "vram_required": "25GB", "available": true,
+     "model_file_ids": ["dit-q8", "te-shard1"], "missing_file_ids": []}
+  ],
+  "files": [
+    {"filename": "qwen-image-2.1-Q8_0.gguf", "target_dir": "image/qwen-image-2.1/transformers/",
+     "expected_size": 7600000000, "actual_size": 7600000000, "exists": true,
+     "size_matched": true, "ready": true, "placement_status": "correct",
+     "role": "main", "optional": false, "auto_download": false}
+  ]
+}
+```
+
+- 数据源：引擎目录 `manifest.yaml` 的 `models` 块 + `config.models_root`；
+  无 manifest 时返回空清单（含 `message` 说明原因），不返回 404
+- `format: json` 文件不参与检测；大小容差 1%；`optional` 缺失不阻断
+- `?refresh=1` 跳过 5 秒缓存（文件下载状态变化后强制刷新）
+- 共享前端组件：`GET /sdk/model-inventory.js`，WebUI 接入方式见 §引擎服务骨架与 upload
 
 ## 3. POST /load
 
@@ -128,6 +160,26 @@ data: {"progress":0.0,"stage":"error","error":{"type":"engine_busy","message":"�
 - 推理异常：`type=engine_error`
 - 客户端断开时引擎应停止后续计算（SDK 默认处理）
 
+### 进度上报（`progress` 模块）
+
+引擎的 `progress_reporter.py` 继承 `BaseProgressReporter`，只保留**阶段常量**与语义化方法
+（如 `emit_vae_decoding`），帧构造、心跳、完成/错误帧、耗时统计与平台任务上报由基类负责：
+
+```python
+from aireliable_engine import BaseProgressReporter
+
+class ProgressReporter(BaseProgressReporter):
+    heartbeat_stage = "generating"      # 可选：覆写心跳默认值
+
+    async def emit_vae_decoding(self, step: int) -> None:
+        await self.emit_async(0.8, "vae_decoding", step=step)
+```
+
+- 构造兼容两种旧形态：`ProgressReporter(stream, task_id="")`（TTS 类）与
+  `ProgressReporter(stream, task_reporter=reporter)`（视频类）
+- 设置 `task_id` / `task_reporter` 后，`init_task_reporter()` 会按
+  `created → running → succeeded/failed` 桥接平台任务状态
+
 ## 6. GET /status
 
 ```json
@@ -198,11 +250,42 @@ data: {"progress":0.0,"stage":"error","error":{"type":"engine_busy","message":"�
 | GET | `/nodes/{node_type}` | 单个节点定义 |
 | GET/POST | `/log_level` | 查询 / 动态设置日志级别 |
 
+## 引擎服务骨架与 upload
+
+8 端点、CORS、`/log_level`、根路径 307、静态挂载由 `build_engine_app` 注册，
+引擎只声明差异（额外路由、静态目录、启停钩子）：
+
+```python
+router = APIRouter()
+mount_upload(router, lambda: get_config().output_root / "uploads")  # 请求时解析目录
+app = build_engine_app(MyEngine, config=config,
+                       static_dirs={"/ui": WEBUI, "/output": config.output_root},
+                       extra_routers=[router])
+run_engine_server(app, config=config)
+```
+
+- `mount_upload` 注册 `POST /upload`（字段名 `file`）：文件名只取 basename（防路径穿越）
+  + 8 位 uuid 前缀（防重名），1MB 分块写盘，返回 `{"path","filename","size"}`；
+  `url_prefix` 非空时追加 `url`（如 VSR 的 `/output/uploads`）。
+- `target_dir` 可传固定路径或零参函数（引擎 import 早于配置解析）。
+- 路由顺序：标准端点 → 根路径重定向 → `/log_level` → 静态目录 → `extra_routers`
+  （额外路由最后注册，便于 catch-all 反向代理）。
+- 模型清单 WebUI（v0.5.0+）：在 `index.html` 的 `</body>` 前加
+
+  ```html
+  <div id="sdk-model-inventory"></div>
+  <script src="/sdk/model-inventory.js?v=0.5.0"></script>
+  ```
+
+  组件自动 `fetch('/models')` 并渲染档位 / 文件 / 期望大小；窄布局可加
+  `data-open="false"` 让文件表默认折叠。
+
 ## 最小联调脚本
 
 ```bash
 curl http://127.0.0.1:7100/health
 curl http://127.0.0.1:7100/capabilities
+curl http://127.0.0.1:7100/models
 curl -X POST http://127.0.0.1:7100/load -H "Content-Type: application/json" -d '{"variant":"default"}'
 curl -N -X POST http://127.0.0.1:7100/infer -H "Content-Type: application/json" \
   -d '{"variant":"default","inputs":{"value":"hello"}}'

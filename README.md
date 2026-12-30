@@ -3,7 +3,7 @@
 > Build pluggable AIReliable engines with a pip-installable SDK — no platform source code required.
 > 用 pip 安装的 SDK 开发 AIReliable 可插拔引擎，无需平台源码。
 
-> 版本：0.3.0 ｜ Python：3.10 / 3.11 ｜ 许可证：Apache-2.0
+> 版本：0.5.0 ｜ Python：3.10 / 3.11 ｜ 许可证：Apache-2.0
 
 ---
 
@@ -40,10 +40,10 @@ pip install "aireliable-engine-sdk[dev]"
 
 ```bash
 # 直接装 Release 里的 wheel
-pip install https://github.com/AIJianGe/aireliable-engine-sdk/releases/download/v0.3.0/aireliable_engine_sdk-0.3.0-py3-none-any.whl
+pip install https://github.com/AIJianGe/aireliable-engine-sdk/releases/download/v0.5.0/aireliable_engine_sdk-0.5.0-py3-none-any.whl
 
 # 或从标签源码安装
-pip install git+https://github.com/AIJianGe/aireliable-engine-sdk.git@v0.3.0
+pip install git+https://github.com/AIJianGe/aireliable-engine-sdk.git@v0.5.0
 ```
 
 ---
@@ -202,6 +202,7 @@ curl -X POST http://127.0.0.1:7100/infer -H "Content-Type: application/json" -d 
 | [HTTP 契约](docs/http-contract.md) | 8 端点、SSE 帧、错误格式、版本握手 |
 | [工作流](docs/workflow.md) | YAML 结构、引用语法、条件 DSL、自定义节点 |
 | [打包与分发](docs/package.md) | 包布局、`pack`、内容哈希、导入与来源记录 |
+| [设备探测](docs/device.md) | platform / local 模式、显存三态查询、dtype 能力 |
 | [常见问题](docs/faq.md) | 启动、校验、推理、兼容性报错 |
 
 ## 七、开发与测试
@@ -218,6 +219,8 @@ pytest tests/ -v && ruff check src/ tests/
 
 | SDK 版本 | 主要变更 |
 |---|---|
+| 0.5.0 | 引擎侧模型清单：`GET /models` + `GET /sdk/model-inventory.js`（档位 / 文件 / 期望大小 / 缺失数，与平台「模型管理」同口径）；`/capabilities` 用 manifest 覆盖档位可用性 |
+| 0.4.0 | 通用能力下沉：`device`（探测 / 显存 / dtype）、`progress`（进度基类）、`server`（引擎骨架 + `mount_upload`）、`config`（`EngineConfig` 基类）、`model_paths`（模型就绪检查） |
 | 0.3.0 | 独立仓库发布；manifest 契约与 CLI 逐步下沉（详见发布说明） |
 | 0.2.5 | 节点体系增强（`params_schema.format`、本地目录发现、默认工作流模板） |
 | 0.2.0 | 工作流范式：`WorkflowEngine` / `BaseNode` / `NodeRegistry` / `WorkflowExecutor` / 安全 DSL / 基础节点库 |

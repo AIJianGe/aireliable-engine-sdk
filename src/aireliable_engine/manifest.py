@@ -35,7 +35,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import (
@@ -170,12 +170,13 @@ _SOURCE_TYPES = {"github", "local", "registry"}
 # ===========================================================================
 # ===========================================================================
 
-# 13 类顶层目录（用于 target_dir / model_layout.base / lora.scan_dir 校验）
+# 14 类顶层目录（用于 target_dir / model_layout.base / lora.scan_dir 校验）
 # 任务 64（Schema 治理）：新增 `audio` —— 与 HF「音频任务独立成族」一致，
 # 用于音效 / 视频转音频（V2A/Foley）等非语音类引擎（如 foleycrafter）。
+# 任务 104：新增 `music` —— 音乐（歌曲/纯音乐生成）独立成族，不再挂在 voice 下。
 # 注意：本常量在 engine_scaffolder.py / model_placement_checker.py 另有副本，须同改。
 _MODEL_TOP_LEVEL_DIRS = frozenset({
-    "shared", "image", "video", "voice", "audio", "llm", "multimodal",
+    "shared", "image", "video", "voice", "audio", "music", "llm", "multimodal",
     "embedding", "reranker", "detection", "segmentation",
     "restoration", "misc",
 })
@@ -476,7 +477,7 @@ class NodePackageDep(BaseModel):
 
 
 def _validate_model_top_level_dir(value: str, field_name: str) -> str:
-    """校验目录路径必须以 12 类顶层目录之一开头。
+    """校验目录路径必须以 14 类顶层目录之一开头。
 
     Args:
         value: 待校验的目录路径（如 "image/checkpoints/ernie-image/"）。
@@ -486,7 +487,7 @@ def _validate_model_top_level_dir(value: str, field_name: str) -> str:
         标准化后的路径（去除尾部斜杠）。
 
     Raises:
-        ValueError: 路径不以 12 类顶层目录开头。
+        ValueError: 路径不以 14 类顶层目录开头。
     """
     if not value or not value.strip():
         raise ValueError(f"{field_name} 不能为空")
@@ -504,7 +505,7 @@ def _validate_model_top_level_dir(value: str, field_name: str) -> str:
     first_segment = v.split("/", 1)[0]
     if first_segment not in _MODEL_TOP_LEVEL_DIRS:
         raise ValueError(
-            f"{field_name} {value!r} 必须以 12 类顶层目录之一开头："
+            f"{field_name} {value!r} 必须以 14 类顶层目录之一开头："
             f"{sorted(_MODEL_TOP_LEVEL_DIRS)}（实际首段：{first_segment!r}）"
         )
     return v
@@ -1321,6 +1322,9 @@ class EnvConfigSchema(BaseModel):
     # （llama-server -ngl auto --fit on 按实际显存自动分配 GPU/CPU 层数）。
     # 未声明（False）的引擎维持硬门禁（显存不足直接报错，避免 load 阶段 OOM）
     supports_device_policy: bool = False
+    # 任务 103 / §二.0.2：LLM 引擎是否支持用户按 variant 覆盖上下文（ctx）。
+    # 默认 True（必须履行 ctx 覆盖契约）；底层确实不支持自定义 ctx 时声明 False 并写明原因。
+    supports_ctx_override: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """转换为普通 dict（不含 None 字段）。"""
@@ -1354,6 +1358,715 @@ class RecommendedVersionsSchema(BaseModel):
     torchvision: str | None = None
     torchaudio: str | None = None
     reason: str = ""
+
+
+# ===========================================================================
+# 任务 93：native 引擎环境声明（manifest.native_env）
+# ===========================================================================
+
+_NATIVE_ENV_CHECK_TYPES = (
+    "file_exists",
+    "command",
+    "driver_cuda_min",
+    "gpu_arch_in",
+    "resource_min",
+    "env_var",
+)
+_NATIVE_ENV_INSTALL_TYPES = ("bundled", "manual", "winget", "url")
+_WINGET_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,99}$")
+_NATIVE_ENV_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_GPU_ARCH_RE = re.compile(r"^sm_\d{2,3}$")
+_VERSION_NUM_RE = re.compile(r"^\d+(\.\d+){1,2}$")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _ensure_relative_safe_path(value: str, field_name: str) -> str:
+    """校验相对路径：禁止绝对路径与 '..' 越界。"""
+    v = (value or "").strip()
+    if not v:
+        raise ValueError(f"{field_name} 不能为空")
+    if v.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", v):
+        raise ValueError(f"{field_name} 必须是相对路径，禁止绝对路径")
+    parts = re.split(r"[\\/]+", v)
+    if any(p == ".." for p in parts):
+        raise ValueError(f"{field_name} 不允许包含 '..' 路径越界")
+    return v
+
+
+class NativeEnvInstallSchema(BaseModel):
+    """原生引擎前置依赖的安装方式声明（任务 93）。
+
+    type:
+        - ``bundled``：随引擎包提供，无需动作
+        - ``manual``：只展示手动安装指引（manual_url / manual_steps）
+        - ``winget``：平台调用 winget 安装（package 必填）
+        - ``url``：平台 HTTPS 下载 + sha256 校验到引擎目录（url/sha256/dest 必填）
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["bundled", "manual", "winget", "url"] = "manual"
+    package: str | None = None
+    version: str | None = None
+    url: str | None = None
+    sha256: str | None = None
+    dest: str | None = None
+    manual_url: str | None = None
+    manual_steps: list[str] = Field(default_factory=list)
+    size_mb: int | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("install.url 不能为空字符串")
+        if not v.lower().startswith("https://"):
+            raise ValueError("install.url 仅允许 HTTPS 地址")
+        return v
+
+    @field_validator("manual_url")
+    @classmethod
+    def _validate_manual_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("install.manual_url 不能为空字符串")
+        if not (v.lower().startswith("http://") or v.lower().startswith("https://")):
+            raise ValueError("install.manual_url 必须以 http:// 或 https:// 开头")
+        return v
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", v):
+            raise ValueError("install.sha256 必须是 64 位十六进制字符串")
+        return v
+
+    @field_validator("size_mb")
+    @classmethod
+    def _validate_size_mb(cls, v: int | None) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError("install.size_mb 必须为正整数")
+        return v
+
+    @field_validator("manual_steps")
+    @classmethod
+    def _validate_steps(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(s, str) or not s.strip() for s in v):
+            raise ValueError("install.manual_steps 元素必须为非空字符串")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_install_consistency(self) -> "NativeEnvInstallSchema":
+        if self.type == "winget":
+            if not self.package or not _WINGET_PACKAGE_RE.match(self.package):
+                raise ValueError(
+                    "install.type=winget 时 package 必填且只能包含字母/数字/._+-"
+                )
+        elif self.package:
+            raise ValueError("install.package 仅 type=winget 时允许设置")
+        if self.type == "url":
+            if not self.url:
+                raise ValueError("install.type=url 时 url 必填")
+            if not self.sha256:
+                raise ValueError("install.type=url 时 sha256 必填（完整性校验）")
+            if not self.dest:
+                raise ValueError("install.type=url 时 dest 必填（下载落地相对路径）")
+            self.dest = _ensure_relative_safe_path(self.dest, "install.dest")
+        elif self.dest or self.url or self.sha256:
+            raise ValueError("install.url/sha256/dest 仅 type=url 时允许设置")
+        return self
+
+
+class NativeEnvCheckSchema(BaseModel):
+    """原生引擎前置检查项（任务 93）。
+
+    type 白名单：
+        - ``file_exists``：path 指向的文件/目录存在
+        - ``command``：command 参数数组执行成功（exit 0；不走 shell）
+        - ``driver_cuda_min``：NVIDIA 驱动 CUDA 版本 >= min
+        - ``gpu_arch_in``：当前 GPU 架构（sm_75/sm_86/...）在 supported 中
+        - ``resource_min``：内存 / 磁盘下限（min_ram_gb / min_free_disk_gb）
+        - ``env_var``：环境变量存在（可选 value 精确匹配）
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str = ""
+    type: Literal[
+        "file_exists",
+        "command",
+        "driver_cuda_min",
+        "gpu_arch_in",
+        "resource_min",
+        "env_var",
+    ] = "file_exists"
+    required: bool = True
+    path: str | None = None
+    command: list[str] = Field(default_factory=list)
+    min: str | None = None
+    supported: list[str] = Field(default_factory=list)
+    message: str = ""
+    min_ram_gb: float | None = None
+    min_free_disk_gb: float | None = None
+    name: str | None = None
+    value: str | None = None
+    timeout_s: int = 30
+    install: NativeEnvInstallSchema | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not _NATIVE_ENV_ID_RE.match(v):
+            raise ValueError(
+                "native_env.checks[].id 必须为小写字母开头，仅含小写字母/数字/下划线，长度 2-48"
+            )
+        return v
+
+    @field_validator("command")
+    @classmethod
+    def _validate_command(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(a, str) or a == "" for a in v):
+            raise ValueError("command 列表元素必须为非空字符串")
+        return v
+
+    @field_validator("supported")
+    @classmethod
+    def _validate_supported(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if not isinstance(item, str) or not _GPU_ARCH_RE.match(item):
+                raise ValueError(
+                    f"supported 元素 {item!r} 必须形如 sm_75 / sm_86 / sm_120"
+                )
+        return v
+
+    @field_validator("timeout_s")
+    @classmethod
+    def _validate_timeout_s(cls, v: int) -> int:
+        if v < 1 or v > 3600:
+            raise ValueError("timeout_s 必须在 1-3600 秒之间")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_check_consistency(self) -> "NativeEnvCheckSchema":
+        if self.type == "file_exists":
+            if not self.path or not self.path.strip():
+                raise ValueError("type=file_exists 时 path 必填")
+        elif self.type == "command":
+            if not self.command:
+                raise ValueError("type=command 时 command 必填")
+        elif self.type == "driver_cuda_min":
+            if not self.min or not _VERSION_NUM_RE.match(self.min):
+                raise ValueError("type=driver_cuda_min 时 min 必填（如 12.8）")
+        elif self.type == "gpu_arch_in":
+            if not self.supported:
+                raise ValueError("type=gpu_arch_in 时 supported 必填")
+        elif self.type == "resource_min":
+            if self.min_ram_gb is None and self.min_free_disk_gb is None:
+                raise ValueError(
+                    "type=resource_min 时 min_ram_gb / min_free_disk_gb 至少填一个"
+                )
+            if self.min_ram_gb is not None and self.min_ram_gb <= 0:
+                raise ValueError("min_ram_gb 必须大于 0")
+            if self.min_free_disk_gb is not None and self.min_free_disk_gb <= 0:
+                raise ValueError("min_free_disk_gb 必须大于 0")
+        elif self.type == "env_var":
+            if not self.name or not _ENV_VAR_NAME_RE.match(self.name):
+                raise ValueError("type=env_var 时 name 必填且为合法环境变量名")
+        # D93-4：驱动类检查禁止自动安装（只允许 manual/bundled）
+        if (
+            self.type == "driver_cuda_min"
+            and self.install is not None
+            and self.install.type in ("winget", "url")
+        ):
+            raise ValueError("驱动类检查禁止自动安装（install.type 仅允许 manual/bundled）")
+        return self
+
+
+class NativeEnvSetupSchema(BaseModel):
+    """原生引擎自带初始化程序声明（任务 93）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = "初始化原生运行环境"
+    executable: str
+    args: list[str] = Field(default_factory=list)
+    timeout_s: int = 600
+
+    @field_validator("executable")
+    @classmethod
+    def _validate_executable(cls, v: str) -> str:
+        return _ensure_relative_safe_path(v, "native_env.setup.executable")
+
+    @field_validator("args")
+    @classmethod
+    def _validate_args(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(a, str) or a == "" for a in v):
+            raise ValueError("setup.args 列表元素必须为非空字符串")
+        return v
+
+    @field_validator("timeout_s")
+    @classmethod
+    def _validate_timeout_s(cls, v: int) -> int:
+        if v < 1 or v > 7200:
+            raise ValueError("setup.timeout_s 必须在 1-7200 秒之间")
+        return v
+
+
+class NativeEnvResourcesSchema(BaseModel):
+    """原生引擎资源下限声明（仅展示提示，不参与自动安装）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_ram_gb: float | None = None
+    min_free_disk_gb: float | None = None
+
+    @model_validator(mode="after")
+    def _validate_positive(self) -> "NativeEnvResourcesSchema":
+        if self.min_ram_gb is not None and self.min_ram_gb <= 0:
+            raise ValueError("resources.min_ram_gb 必须大于 0")
+        if self.min_free_disk_gb is not None and self.min_free_disk_gb <= 0:
+            raise ValueError("resources.min_free_disk_gb 必须大于 0")
+        return self
+
+
+class NativeEnvSchema(BaseModel):
+    """manifest.yaml 的 native_env 块（任务 93，仅 runtime=native 允许）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    checks: list[NativeEnvCheckSchema] = Field(default_factory=list)
+    setup: NativeEnvSetupSchema | None = None
+    resources: NativeEnvResourcesSchema | None = None
+
+    @field_validator("checks")
+    @classmethod
+    def _validate_unique_ids(
+        cls, v: list[NativeEnvCheckSchema]
+    ) -> list[NativeEnvCheckSchema]:
+        seen: set[str] = set()
+        for item in v:
+            if item.id in seen:
+                raise ValueError(f"native_env.checks[].id 重复: {item.id!r}")
+            seen.add(item.id)
+        return v
+
+
+# ===========================================================================
+# 任务 95：引擎运行时组件声明（manifest.runtime_components）
+# ===========================================================================
+
+_COMPONENT_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_COMPONENT_VARIANT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_COMPONENT_OS = ("windows", "linux", "darwin", "any")
+_COMPONENT_ARCH = ("x64", "arm64", "any")
+_COMPONENT_BACKEND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+class RuntimeComponentWhenSchema(BaseModel):
+    """运行时组件变体的适用条件（任务 95）。
+
+    所有字段均选填；全部为空表示“任意环境”。多个字段之间取 AND，
+    同一字段的列表内部取 OR。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    os: list[str] = Field(default_factory=list)
+    arch: list[str] = Field(default_factory=list)
+    gpu_arch: list[str] = Field(default_factory=list)
+    backend: list[str] = Field(default_factory=list)
+    min_driver_cuda: str | None = None
+
+    @field_validator("os")
+    @classmethod
+    def _validate_os(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if item not in _COMPONENT_OS:
+                raise ValueError(
+                    f"runtime_components.when.os 含非法值 {item!r}（允许：{'/'.join(_COMPONENT_OS)}）"
+                )
+        return v
+
+    @field_validator("arch")
+    @classmethod
+    def _validate_arch(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if item not in _COMPONENT_ARCH:
+                raise ValueError(
+                    f"runtime_components.when.arch 含非法值 {item!r}（允许：{'/'.join(_COMPONENT_ARCH)}）"
+                )
+        return v
+
+    @field_validator("gpu_arch")
+    @classmethod
+    def _validate_gpu_arch(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if not isinstance(item, str) or not _GPU_ARCH_RE.match(item):
+                raise ValueError(
+                    f"runtime_components.when.gpu_arch 元素 {item!r} 必须形如 sm_75 / sm_86 / sm_120"
+                )
+        return v
+
+    @field_validator("backend")
+    @classmethod
+    def _validate_backend(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if not isinstance(item, str) or not _COMPONENT_BACKEND_RE.match(item):
+                raise ValueError(
+                    f"runtime_components.when.backend 元素 {item!r} 必须为小写字母/数字/_-（≤32 字符）"
+                )
+        return v
+
+    @field_validator("min_driver_cuda")
+    @classmethod
+    def _validate_min_driver(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not _VERSION_NUM_RE.match(v):
+            raise ValueError("runtime_components.when.min_driver_cuda 必须形如 12.8")
+        return v
+
+
+class RuntimeComponentArchiveSchema(BaseModel):
+    """组件压缩包解包规则（任务 95）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["zip", "7z"] = "zip"
+    entries: list[str] = Field(default_factory=list)
+    strip_components: int = 0
+
+    @field_validator("entries")
+    @classmethod
+    def _validate_entries(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("runtime_components.source.archive.entries 元素必须是非空相对路径")
+            _ensure_relative_safe_path(item, "runtime_components.source.archive.entries[]")
+        return v
+
+    @field_validator("strip_components")
+    @classmethod
+    def _validate_strip_components(cls, v: int) -> int:
+        if v < 0 or v > 4:
+            raise ValueError("runtime_components.source.archive.strip_components 必须在 0-4 之间")
+        return v
+
+
+class RuntimeComponentCompanionSchema(BaseModel):
+    """url 组件的附加归档/文件（任务 95，如 llama.cpp 的 cudart zip）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    mirror_url: str | None = None
+    sha256: str
+    size_bytes: int | None = None
+    archive: RuntimeComponentArchiveSchema | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v.lower().startswith("https://"):
+            raise ValueError("runtime_components.source.companions[].url 仅允许 HTTPS 地址")
+        return v
+
+    @field_validator("mirror_url")
+    @classmethod
+    def _validate_mirror(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v.lower().startswith("https://"):
+            raise ValueError("runtime_components.source.companions[].mirror_url 仅允许 HTTPS 地址")
+        return v
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", v):
+            raise ValueError("runtime_components.source.companions[].sha256 必须是 64 位十六进制字符串")
+        return v
+
+    @field_validator("size_bytes")
+    @classmethod
+    def _validate_size(cls, v: int | None) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError("runtime_components.source.companions[].size_bytes 必须为正整数")
+        return v
+
+
+class RuntimeComponentSourceSchema(BaseModel):
+    """运行时组件变体的来源声明（任务 95）。
+
+    type:
+        - ``bundled``：随引擎目录提供（path 为相对引擎目录路径；可省略，回退组件 executable）
+        - ``url``：从远端下载（HTTPS + sha256 + dest 必填；可带 archive 解包）
+        - ``manual``：仅手动指引，不自动下载
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["bundled", "url", "manual"] = "manual"
+    path: str | None = None
+    url: str | None = None
+    mirror_url: str | None = None
+    sha256: str | None = None
+    dest: str | None = None
+    archive: RuntimeComponentArchiveSchema | None = None
+    # url 组件的附加归档（如 llama.cpp CUDA 包的 cudart-*.zip），与主包解压到同一目标
+    companions: list[RuntimeComponentCompanionSchema] = Field(default_factory=list)
+    manual_url: str | None = None
+    manual_steps: list[str] = Field(default_factory=list)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _ensure_relative_safe_path(v, "runtime_components.source.path")
+
+    @field_validator("url", "mirror_url")
+    @classmethod
+    def _validate_https_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("runtime_components.source.url 不能为空字符串")
+        if not v.lower().startswith("https://"):
+            raise ValueError("runtime_components.source.url 仅允许 HTTPS 地址")
+        return v
+
+    @field_validator("manual_url")
+    @classmethod
+    def _validate_manual_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not (v.lower().startswith("http://") or v.lower().startswith("https://")):
+            raise ValueError("runtime_components.source.manual_url 必须以 http:// 或 https:// 开头")
+        return v
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", v):
+            raise ValueError("runtime_components.source.sha256 必须是 64 位十六进制字符串")
+        return v
+
+    @field_validator("dest")
+    @classmethod
+    def _validate_dest(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _ensure_relative_safe_path(v, "runtime_components.source.dest")
+
+    @field_validator("manual_steps")
+    @classmethod
+    def _validate_steps(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(s, str) or not s.strip() for s in v):
+            raise ValueError("runtime_components.source.manual_steps 元素必须为非空字符串")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_source_consistency(self) -> "RuntimeComponentSourceSchema":
+        if self.type == "url":
+            if not self.url:
+                raise ValueError("runtime_components.source.type=url 时 url 必填")
+            if not self.sha256:
+                raise ValueError("runtime_components.source.type=url 时 sha256 必填（完整性校验）")
+            if not self.dest:
+                raise ValueError("runtime_components.source.type=url 时 dest 必填")
+        else:
+            if self.url or self.mirror_url or self.sha256 or self.dest or self.archive:
+                raise ValueError(
+                    "runtime_components.source 的 url/mirror_url/sha256/dest/archive 仅 type=url 时允许设置"
+                )
+            if self.companions:
+                raise ValueError("runtime_components.source.companions 仅 type=url 时允许设置")
+            if self.type == "manual" and self.path:
+                raise ValueError("runtime_components.source.type=manual 时不能设置 path")
+        if self.type == "bundled" and self.manual_steps:
+            raise ValueError("runtime_components.source.type=bundled 时不能设置 manual_steps")
+        return self
+
+
+class RuntimeComponentVariantSchema(BaseModel):
+    """运行时组件的一个候选变体（按 when 匹配硬件/平台）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str = ""
+    version: str | None = None
+    when: RuntimeComponentWhenSchema = Field(default_factory=RuntimeComponentWhenSchema)
+    source: RuntimeComponentSourceSchema = Field(
+        default_factory=RuntimeComponentSourceSchema
+    )
+    size_bytes: int | None = None
+    changelog: str = ""
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not _COMPONENT_VARIANT_ID_RE.match(v):
+            raise ValueError(
+                "runtime_components.variants[].id 必须为小写字母/数字开头，仅含小写字母/数字/_/-，长度 2-64"
+            )
+        return v
+
+    @field_validator("size_bytes")
+    @classmethod
+    def _validate_size_bytes(cls, v: int | None) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError("runtime_components.variants[].size_bytes 必须为正整数")
+        return v
+
+
+class RuntimeComponentLicenseSchema(BaseModel):
+    """运行时组件许可声明（任务 95）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = ""
+    url: str | None = None
+    redistributable: bool = True
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not (v.lower().startswith("http://") or v.lower().startswith("https://")):
+            raise ValueError("runtime_components.license.url 必须以 http:// 或 https:// 开头")
+        return v
+
+
+class RuntimeComponentFeedSchema(BaseModel):
+    """组件版本目录来源（任务 95）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    key: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not (v.lower().startswith("https://") or v.lower().startswith("http://")):
+            raise ValueError("runtime_components.feed.url 必须以 http:// 或 https:// 开头")
+        return v
+
+
+class RuntimeComponentSchema(BaseModel):
+    """manifest.runtime_components[]：一个受版本管理的外部运行时组件（任务 95）。
+
+    Attributes:
+        id: 组件 ID（小写字母开头，[a-z0-9_]，长度 2-48）。
+        label: 展示名称。
+        executable: 生效可执行文件相对引擎目录路径（如 bin/tela.exe）。
+        install_dir: 可选受管安装目录（相对引擎目录）。
+        env_var / env_var_kind: 可选环境变量覆盖（file 指向可执行文件，dir 指向目录）。
+        version_cmd: 可选版本探测命令（支持 {exe} 占位；不走 shell）。
+        max_size_mb: 单个组件下载大小上限（默认 2048MB，最大 8192MB）。
+        license: 许可元数据（redistributable=false 时安装需用户确认）。
+        feed: 远端版本目录来源。
+        variants: manifest 内置变体（兜底/本地 bundled）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str = ""
+    executable: str
+    install_dir: str | None = None
+    env_var: str | None = None
+    env_var_kind: Literal["file", "dir"] = "file"
+    version_cmd: list[str] = Field(default_factory=list)
+    max_size_mb: int = 2048
+    license: RuntimeComponentLicenseSchema = Field(
+        default_factory=RuntimeComponentLicenseSchema
+    )
+    feed: RuntimeComponentFeedSchema | None = None
+    variants: list[RuntimeComponentVariantSchema] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not _COMPONENT_ID_RE.match(v):
+            raise ValueError(
+                "runtime_components[].id 必须为小写字母开头，仅含小写字母/数字/下划线，长度 2-48"
+            )
+        return v
+
+    @field_validator("executable")
+    @classmethod
+    def _validate_executable(cls, v: str) -> str:
+        return _ensure_relative_safe_path(v, "runtime_components[].executable")
+
+    @field_validator("install_dir")
+    @classmethod
+    def _validate_install_dir(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _ensure_relative_safe_path(v, "runtime_components[].install_dir")
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not _ENV_VAR_NAME_RE.match(v):
+            raise ValueError("runtime_components[].env_var 必须为合法环境变量名")
+        return v
+
+    @field_validator("version_cmd")
+    @classmethod
+    def _validate_version_cmd(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(a, str) or a == "" for a in v):
+            raise ValueError("runtime_components[].version_cmd 元素必须为非空字符串")
+        return v
+
+    @field_validator("max_size_mb")
+    @classmethod
+    def _validate_max_size_mb(cls, v: int) -> int:
+        if v < 1 or v > 8192:
+            raise ValueError("runtime_components[].max_size_mb 必须在 1-8192 之间")
+        return v
+
+    @field_validator("variants")
+    @classmethod
+    def _validate_unique_variant_ids(
+        cls, v: list[RuntimeComponentVariantSchema]
+    ) -> list[RuntimeComponentVariantSchema]:
+        seen: set[str] = set()
+        for item in v:
+            if item.id in seen:
+                raise ValueError(f"runtime_components[].variants[].id 重复: {item.id!r}")
+            seen.add(item.id)
+        return v
 
 
 # ===========================================================================
@@ -1430,8 +2143,26 @@ class ManifestSchema(BaseModel):
     engine_name: str = Field(..., min_length=1)
     engine_version: str = Field(..., min_length=1)
     aireliable_compat: str = Field(..., min_length=1)
-    uv_env_name: str = Field(..., min_length=1)
+    # runtime=python 时必填（由跨字段校验器 enforce，保持旧行为不变）；
+    # runtime=native 时可为空（原生引擎不需要 Python 环境）。
+    uv_env_name: str = ""
     export_mode: str = "source"
+
+    # ===== 任务 92（多运行时）：引擎运行时声明 =====
+    # runtime: "python"（默认，向后兼容所有存量引擎）| "native"（任意编译语言可执行文件）
+    runtime: Literal["python", "native"] = "python"
+    # executable: 仅 native 必填，相对引擎目录（或 code_path）的可执行文件路径，
+    # 禁止绝对路径与 .. 越界。
+    executable: str | None = None
+    # args: 仅 native 使用，启动参数列表；支持 "{port}" 占位（由平台替换为分配端口）。
+    # 引擎也可读取环境变量 AIRELIABLE_PORT。
+    args: list[str] = Field(default_factory=list)
+    # probe_args: 仅 native 可选，版本探针参数（如 ["--version"]），用于启动前/日志记录。
+    probe_args: list[str] = Field(default_factory=list)
+    # 任务 93：原生引擎环境声明（检查项 / 自带初始化程序 / 资源下限）；仅 runtime=native 允许
+    native_env: NativeEnvSchema | None = None
+    # 任务 95：运行时组件版本管理（C++ 运行时二进制，如 tela.exe / llama-server.exe）
+    runtime_components: list[RuntimeComponentSchema] = Field(default_factory=list)
 
     # ===== v0.1 可选字段 =====
     created_at: str | None = None
@@ -1601,9 +2332,30 @@ class ManifestSchema(BaseModel):
     @field_validator("uv_env_name")
     @classmethod
     def _validate_uv_env_name(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("uv_env_name 不能为空")
-        return v.strip()
+        # 空值允许多种运行时表达；是否必填由 _validate_runtime_consistency 按 runtime 判定
+        return (v or "").strip()
+
+    @field_validator("executable")
+    @classmethod
+    def _validate_executable(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("executable 不能为空字符串（仅 runtime=native 使用）")
+        if v.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", v):
+            raise ValueError("executable 必须是相对引擎目录/代码目录的路径，禁止绝对路径")
+        parts = re.split(r"[\\/]+", v)
+        if any(p == ".." for p in parts):
+            raise ValueError("executable 不允许包含 '..' 路径越界")
+        return v
+
+    @field_validator("args", "probe_args")
+    @classmethod
+    def _validate_arg_list(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(a, str) or a == "" for a in v):
+            raise ValueError("args 列表元素必须为非空字符串")
+        return v
 
     @field_validator("export_mode")
     @classmethod
@@ -1681,6 +2433,35 @@ class ManifestSchema(BaseModel):
         return v.strip()
 
     # ===== 跨字段校验 =====
+
+    @model_validator(mode="after")
+    def _validate_runtime_consistency(self) -> ManifestSchema:
+        """任务 92：按 runtime 校验必填字段（默认 python 行为与旧版完全一致）。"""
+        if self.runtime == "native":
+            if not (self.executable or "").strip():
+                raise ValueError("runtime=native 时 executable 必填")
+            if self.entry:
+                raise ValueError("runtime=native 时不能设置 entry（entry 仅用于 python 模块入口）")
+            if self.uv_env_name:
+                raise ValueError(
+                    "runtime=native 时不应设置 uv_env_name（原生运行时不需要 Python 环境）"
+                )
+        else:
+            if not (self.uv_env_name or "").strip():
+                raise ValueError("uv_env_name 不能为空")
+            if self.native_env is not None:
+                raise ValueError("runtime=python 时不允许声明 native_env（仅 native 运行时使用）")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_runtime_component_ids(self) -> ManifestSchema:
+        """任务 95：runtime_components[].id 不得重复。"""
+        seen: set[str] = set()
+        for item in self.runtime_components:
+            if item.id in seen:
+                raise ValueError(f"runtime_components[].id 重复: {item.id!r}")
+            seen.add(item.id)
+        return self
 
     @model_validator(mode="after")
     def _validate_bundle_mode_requires_os(self) -> ManifestSchema:
